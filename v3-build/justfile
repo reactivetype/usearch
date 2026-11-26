@@ -1,0 +1,16 @@
+# One-word commands over build.sh. Install `just` once (e.g. `cargo install just`,
+# `brew install just`, or `apt install just` on Ubuntu 24.04+), then run from this folder:
+#   just build     # compile + install the v3 Python package (30-60 min the first time)
+#   just demo      # run the feature tour against the installed build
+#   just clean     # drop the build cache
+
+build_root := env_var_or_default("BUILD_ROOT", env_var("HOME") / ".cache/usearch-v3")
+
+build:
+    ./build.sh
+
+demo:
+    {{build_root}}/venv/bin/python demo_v3.py
+
+clean:
+    rm -rf {{build_root}}

@@ -1,0 +1,13 @@
+--- a/src/dense_specializations.cuh
++++ b/src/dense_specializations.cuh
+@@ -399,7 +399,9 @@
+         return of(index).hold_keys(util::forkunion_allocator_t {tables_domain(*ram)}, ram->memory_limit, *engines);
+     }
+     static util::status_t load_nvme(void*, std::string_view, usearch_ram_options_t const*,
+-                                    usearch_executor_t) noexcept {
++                                    usearch_executor_t) noexcept
++        requires(!is_nvme_index<index_type_>)
++    {
+         return util::status_code_t::unsupported_k;
+     }
+ 
