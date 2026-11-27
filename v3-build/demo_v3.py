@@ -27,7 +27,7 @@ def recall_at_1(index, queries, k=10, ef=0):
     approx = index.on(pool).search(queries, k, Arena(), expansion_factor=ef)
     exact = index.on(pool).search(queries, 1, Arena(), traversal=Traversal.SCAN)
     a = np.asarray(approx.keys); e = np.asarray(exact.keys)
-    hits = sum(any((a[i, j] == e[i, 0]).all() for j in range(int(approx.counts[i]))) for i in range(len(queries)))
+    hits = sum(any((a[i, j] == e[i, 0]).all() for j in range(int(np.asarray(approx.counts)[i]))) for i in range(len(queries)))
     return hits / len(queries)
 
 
@@ -46,7 +46,7 @@ print("get(uuid) ->", np.asarray(idx.get(Key(u), Arena())).shape, "(two stored r
 section("2. insert (cheap) -> health -> refine rounds -> recall")
 N, D = 20_000, 64
 X = clustered(N, D)
-Q = clustered(500, D)
+Q = X[rng.integers(0, N, 500)] + 0.05 * rng.standard_normal((500, D)).astype(np.float32)  # near the data
 g = DenseIndex.init_ram(D, DenseMetric.ANGULAR, Scalar.BF16, connectivity=16)
 stats = usearch.DenseTraversalStats()
 t = time.perf_counter()
@@ -56,7 +56,7 @@ h = g.on(pool).health()
 print(f"health: reachable {h.reachable}/{h.audited}, depth_from_root={h.depth_from_root}, "
       f"unreached_islands={h.unreached_islands}, stranded_islands={h.stranded_islands}, "
       f"components={h.components}, unlinked={h.unlinked}, underlinked={h.underlinked}")
-print(f"recall@10 (ef=16) before refine: {recall_at_1(g, Q, ef=16):.3f}")
+print("recall@10 before refine:", {ef: round(recall_at_1(g, Q, ef=ef), 3) for ef in (16, 64, 256)})
 for r in range(6):
     t = time.perf_counter()
     rep = g.on(pool).refine()
@@ -65,7 +65,7 @@ for r in range(6):
           f"+{rep.added_links}/-{rep.dropped_links} links, reachable after={rep.reachability.reachable}")
     if rep.verdict != usearch.RefineVerdict.IMPROVED:
         break
-print(f"recall@10 (ef=16) after refine:  {recall_at_1(g, Q, ef=16):.3f}")
+print("recall@10 after refine: ", {ef: round(recall_at_1(g, Q, ef=ef), 3) for ef in (16, 64, 256)})
 s = usearch.DenseTraversalStats()
 g.on(pool).search(Q, 10, Arena(), stats=s)
 print("search telemetry:", "visited", s.visited_members, "distances", s.computed_distances, "restarts", s.restarts)
@@ -75,8 +75,8 @@ print("describe:", g.describe())
 section("3. search_if: predicate admits, rejected nodes still route")
 even = g.on(pool).search(Q[:50], 10, Arena(), predicate=lambda k: int(k) % 100 == 0)  # 1% selectivity
 ks = keys_to_integers(np.asarray(even.keys).reshape(-1, 16)).reshape(50, -1)
-print("1%-selective filter: rows filled", int(np.sum(even.counts)), "/ 500, all admitted:",
-      all(int(k) % 100 == 0 for i in range(50) for k in ks[i, :even.counts[i]]))
+print("1%-selective filter: rows filled", int(np.sum(np.asarray(even.counts))), "/ 500, all admitted:",
+      all(int(k) % 100 == 0 for i in range(50) for k in ks[i, :np.asarray(even.counts)[i]]))
 
 # ---------------------------------------------------------------------------
 section("4. multiply: graph-selected sparse A x B^T (exact products)")
@@ -112,25 +112,27 @@ print("top-1 doc == exact MaxSim top-1:", sum(int(mk[moff[i]]) == exact_best[i] 
 # ---------------------------------------------------------------------------
 section("6. attend: softmax attention folded into the walk")
 ctx, Dh, H = 20_000, 64, 4
-Kc = clustered(ctx, Dh, clusters=200, spread=0.2) * 4.0  # sharper logits
+Kc = clustered(ctx, Dh, clusters=200, spread=0.2) * 4.0
 V = rng.standard_normal((ctx, Dh)).astype(np.float32)
+u = V.view(np.uint32); Vb = ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)  # f32 -> bf16 bits, round-to-nearest-even
+V = (Vb.astype(np.uint32) << 16).view(np.float32)  # the reference uses the same rounded values
 att = DenseIndex.init_ram(Dh, DenseMetric.INNER, Scalar.BF16)
 att.on(pool).insert(np.arange(ctx), Kc)
 att.on(pool).refine()
-Qa = (Kc[rng.integers(0, ctx, 32 * H)] + 0.5 * rng.standard_normal((32 * H, Dh)).astype(np.float32))
-Vb = np.asarray(V, dtype=np.float32)
-row_of = lambda k: int(k)
-for ef in (32, 256):
-    carry = np.zeros((len(Qa), 2), np.float32)
-    s = usearch.DenseTraversalStats()
-    out = np.asarray(att.on(pool).attend(Qa, Vb, row_of, Arena(), head_count=H, expansion_factor=ef,
-                                         carry=carry, outputs_dtype=Scalar.F32, values_dtype=Scalar.F32, stats=s), dtype=np.float32)
-    logits = (Qa @ Kc.T) / np.sqrt(Dh)
+tokens = Kc[rng.integers(0, ctx, 32)]  # 32 decoding steps; each token's H heads look near the same region
+Qa = (np.repeat(tokens, H, axis=0) + 0.5 * rng.standard_normal((32 * H, Dh))).astype(np.float32)
+for label, scale in (("flat   (logits <= 2)", 0.0), ("peaked (logits <= 16)", 1.0)):
+    logits = (Qa @ Kc.T) * (scale or 1 / np.sqrt(Dh))
     w = np.exp(logits - logits.max(1, keepdims=True)); w /= w.sum(1, keepdims=True)
     ref = w @ V
-    rel = np.linalg.norm(out - ref, axis=1) / np.linalg.norm(ref, axis=1)
-    print(f"ef={ef}: keys scored/query≈{s.computed_distances/(len(Qa)//H):.0f} of {ctx} "
-          f"({s.computed_distances/(len(Qa)//H)/ctx:.1%}), median rel. error vs full attention {np.median(rel):.3f}")
+    effective = np.median(1 / np.sum(w ** 2, 1))  # how many keys really carry the weight
+    for ef in (32, 256, 2048):
+        s = usearch.DenseTraversalStats()
+        out = np.asarray(att.on(pool).attend(Qa, Vb, lambda k: int(k), Arena(), head_count=H, expansion_factor=ef,
+                                             score_scale=scale, values_dtype=Scalar.BF16, stats=s), dtype=np.float32)
+        cos = np.sum(out * ref, 1) / (np.linalg.norm(out, axis=1) * np.linalg.norm(ref, axis=1))
+        print(f"{label}: ~{effective:,.0f} effective keys | ef={ef:4d}: scored {s.computed_distances / 32 / ctx:5.1%} of keys "
+              f"per token, median cosine vs full attention {np.median(cos):.5f}")
 
 # ---------------------------------------------------------------------------
 section("7. reshard: cut one index into two graph-local parts, gather back")
@@ -153,11 +155,12 @@ hdr = json.loads(raw[16:16 + hlen])
 print("magic", raw[:8], "size", os.path.getsize(path), "bytes; header keys:", list(hdr))
 for name, col in hdr.items():
     if isinstance(col, dict): print(f"  column {name}: {json.dumps(col)[:120]}")
-v = DenseIndex.view_ram(path)
-print("view_ram len", len(v), "| mutating a view ->", end=" ")
-try: v.insert([1], X[:1])
-except usearch.Error as e: print(type(e).__name__)
-print("view recall", recall_at_1(v, Q))
+try:
+    DenseIndex.view_ram(path)
+except usearch.UnsupportedError as e:
+    print("view_ram ->", e, "(at this commit)")
+v = DenseIndex.load_ram(path, executor=pool)
+print("load_ram len", len(v), "| recall@10 of the reloaded copy", recall_at_1(v, Q))
 
 # ---------------------------------------------------------------------------
 section("9. atomic batch visibility under concurrent search")
@@ -178,7 +181,7 @@ async def two():
     r = await a
     return r
 r = asyncio.run(two())
-print("  awaited result counts:", list(r.counts))
+print("  awaited result counts:", list(np.asarray(r.counts)))
 
 # ---------------------------------------------------------------------------
 section("11. other modalities")
@@ -187,8 +190,8 @@ words = ["kitten", "sitting", "mitten", "smitten", "bitten", "written", "kitchen
 w.insert(list(range(len(words))), words)
 m = w.search(["sittin", "kitchn"], 2, Arena())
 for i, q in enumerate(["sittin", "kitchn"]):
-    k = keys_to_integers(np.asarray(m.keys)[i][:m.counts[i]])
-    print(f"  sequence {q!r} -> {[words[j] for j in k]} distances {list(np.asarray(m.distances)[i][:m.counts[i]])}")
+    k = keys_to_integers(np.asarray(m.keys)[i][:np.asarray(m.counts)[i]])
+    print(f"  sequence {q!r} -> {[words[j] for j in k]} distances {list(np.asarray(m.distances)[i][:np.asarray(m.counts)[i]])}")
 
 shapes = [rng.random((p, 3), dtype=np.float32) for p in (5, 9, 13, 20)]
 th_ = 0.7; R = np.array([[np.cos(th_), -np.sin(th_), 0], [np.sin(th_), np.cos(th_), 0], [0, 0, 1]], np.float32)
@@ -196,8 +199,8 @@ sh = ShapesIndex.init_ram(ShapesMetric.HAUSDORFF)
 sh.insert([1, 2, 3, 4], shapes)
 q = (shapes[2] @ R.T + 5.0)[rng.permutation(13)]  # rotated, shifted, shuffled copy of shape 3
 m = sh.search(q, 2, Arena())
-print("  shape query (rotated+translated+shuffled #3) ->", keys_to_integers(np.asarray(m.keys)[0][:m.counts[0]]).tolist(),
-      np.round(np.asarray(m.distances)[0][:m.counts[0]], 4).tolist())
+print("  shape query (rotated+translated+shuffled #3) ->", keys_to_integers(np.asarray(m.keys)[0][:np.asarray(m.counts)[0]]).tolist(),
+      np.round(np.asarray(m.distances)[0][:np.asarray(m.counts)[0]], 4).tolist())
 
 stops = np.full((4, 11), np.nan)
 stops[:, 0] = [48.8566, 48.8656, 52.52, 40.7128]
@@ -207,6 +210,6 @@ geo.insert([1, 2, 3, 4], stops)
 k, _ = geo.within(stops[0], Arena(), metres=2000.0).query(0)
 m = geo.search(stops[0:1], 4, Arena())
 print("  geo within 2km of Paris:", sorted(keys_to_integers(np.asarray(k)).tolist()),
-      "| nearest order:", keys_to_integers(np.asarray(m.keys)[0][:m.counts[0]]).tolist(),
-      "chord m:", np.round(np.asarray(m.distances)[0][:m.counts[0]]).tolist())
+      "| nearest order:", keys_to_integers(np.asarray(m.keys)[0][:np.asarray(m.counts)[0]]).tolist(),
+      "chord m:", np.round(np.asarray(m.distances)[0][:np.asarray(m.counts)[0]]).tolist())
 print("\nDONE")

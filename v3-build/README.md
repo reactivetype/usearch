@@ -42,3 +42,13 @@ Needs git, CMake >= 3.28, Python >= 3.12 and GCC 13+ (or Clang 18+).
 
 - `MULTIVERSIONED=OFF` with `USEARCH_MARCH=native` does not compile at `81e8b7d`.
 - Clang 18 crashes on the Sapphire Rapids FP16 kernels; use GCC.
+- `DenseIndex.view_ram` (serve a checkpoint in place) answers `UnsupportedError` at this
+  commit; `load_ram` copies it in instead.
+
+## Demo
+
+`demo_output.txt` is one run of `demo_v3.py` on a 4-core Sapphire Rapids VM. Each section
+checks a v3 feature against brute force: refine raising recall@10, `search_if` at 1%
+selectivity, `multiply` products, `maxsim`, `attend` under flat and peaked attention,
+resharding, the SafeGraphs header, whole-batch visibility, deferred calls, and the
+sequence, shape and geospatial modalities.

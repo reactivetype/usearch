@@ -1,0 +1,67 @@
+capabilities: serial,haswell,skylake,icelake,genoa,sapphire,sapphireamx
+
+=== 1. 128-bit keys & several vectors per key ===
+Key(42) renders as 00000000-0000-0000-0000-00000000002a
+count(uuid) = 2 | count(42) = 1 | len = 3
+get(uuid) -> (2, 4) (two stored rows)
+
+=== 2. insert (cheap) -> health -> refine rounds -> recall ===
+insert 20000 @ expansion 16: 0.21s, distances=9071016
+health: reachable 19977/20000, depth_from_root=12, unreached_islands=21, stranded_islands=0, components=1, unlinked=23, underlinked=9363
+recall@10 before refine: {16: 0.326, 64: 0.534, 256: 0.802}
+ round 0: 0.91s verdict=IMPROVED changed=19765 islands 23->21 reconnected, neighborhoods=2, +68562/-119939 links, reachable after=19998
+ round 1: 1.02s verdict=IMPROVED changed=7024 islands 2->2 reconnected, neighborhoods=2, +6479/-11760 links, reachable after=20000
+ round 2: 1.13s verdict=IMPROVED changed=1777 islands 0->0 reconnected, neighborhoods=2, +1968/-748 links, reachable after=20000
+ round 3: 1.21s verdict=IMPROVED changed=519 islands 0->0 reconnected, neighborhoods=2, +536/-175 links, reachable after=20000
+ round 4: 1.32s verdict=IMPROVED changed=1182 islands 0->0 reconnected, neighborhoods=2, +1456/-312 links, reachable after=20000
+ round 5: 1.17s verdict=IMPROVED changed=1111 islands 0->0 reconnected, neighborhoods=2, +1343/-287 links, reachable after=20000
+recall@10 after refine:  {16: 0.712, 64: 0.938, 256: 0.994}
+search telemetry: visited 19891 distances 121750 restarts 0
+describe: DenseIndexDescription(dimensions=64, size=20000, capacity=31744)
+
+=== 3. search_if: predicate admits, rejected nodes still route ===
+1%-selective filter: rows filled 500 / 500, all admitted: True
+
+=== 4. multiply: graph-selected sparse A x B^T (exact products) ===
+pairs=38531 of 2000000 dense (1.93% density), avg 385 cols/row
+max |score - exact| = 0.0019 (bf16 storage), true argmax column present in 95/100 rows
+
+=== 5. maxsim: late interaction (ColBERT-style) over multi-vector documents ===
+top-1 doc == exact MaxSim top-1: 20 / 20 | == source doc: 20 / 20
+
+=== 6. attend: softmax attention folded into the walk ===
+flat   (logits <= 2): ~16,084 effective keys | ef=  32: scored  0.9% of keys per token, median cosine vs full attention 0.31721
+flat   (logits <= 2): ~16,084 effective keys | ef= 256: scored  3.0% of keys per token, median cosine vs full attention 0.46396
+flat   (logits <= 2): ~16,084 effective keys | ef=2048: scored 17.6% of keys per token, median cosine vs full attention 0.65527
+peaked (logits <= 16): ~86 effective keys | ef=  32: scored  0.9% of keys per token, median cosine vs full attention 0.95329
+peaked (logits <= 16): ~86 effective keys | ef= 256: scored  3.1% of keys per token, median cosine vs full attention 0.99998
+peaked (logits <= 16): ~86 effective keys | ef=2048: scored 17.6% of keys per token, median cosine vs full attention 0.99998
+
+=== 7. reshard: cut one index into two graph-local parts, gather back ===
+cut: src=0 left=10000 right=10000 verdict=IMPROVED
+gather: left=20000 right=0 verdict=IMPROVED, recall 0.884
+
+=== 8. SafeGraphs checkpoint: save, inspect, load & view ===
+magic b'SAFEGRPH' size 4329728 bytes; header keys: ['__metadata__', 'key', 'value', 'neighbors', 'norms']
+  column __metadata__: {"alignment": 4096, "metric": "angular"}
+  column key: {"dtype": "uuid", "data": [0, 320000]}
+  column value: {"dtype": "bf16", "shape": 64, "data": [323584, 2883584]}
+  column neighbors: {"dtype": "u32", "shape": 16, "data": [2883584, 4163584]}
+  column norms: {"dtype": "f32", "shape": 2, "data": [4165632, 4325632]}
+view_ram -> RAM shards copy a checkpoint in and cannot serve a mapping in place yet (at this commit)
+load_ram len 20000 | recall@10 of the reloaded copy 0.848
+
+=== 9. atomic batch visibility under concurrent search ===
+sizes a concurrent reader observed: [0, 2000, 4000, 6000, 8000, 10000] (only whole-batch multiples)
+
+=== 10. deferred calls with asyncio ===
+  status right after submit: DEFERRED
+  awaited result counts: [np.uint64(5), np.uint64(5), np.uint64(5), np.uint64(5), np.uint64(5), np.uint64(5), np.uint64(5), np.uint64(5), np.uint64(5), np.uint64(5)]
+
+=== 11. other modalities ===
+  sequence 'sittin' -> ['sitting', 'bitten'] distances [np.float64(1.0), np.float64(2.0)]
+  sequence 'kitchn' -> ['kitchen', 'kitten'] distances [np.float64(1.0), np.float64(2.0)]
+  shape query (rotated+translated+shuffled #3) -> [3, 1] [0.0, 0.3847]
+  geo within 2km of Paris: [1, 2] | nearest order: [1, 2, 3, 4] chord m: [0.0, 1001.0, 879004.0, 5650416.0]
+
+DONE
